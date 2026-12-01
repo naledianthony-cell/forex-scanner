@@ -1,4 +1,3 @@
-
 """Forex setup scanner: liquidity sweeps and resistance breaks."""
 import os
 import sys
@@ -17,6 +16,7 @@ SWEEP_HIGHS = True
 SWEEP_LOWS = True
 BREAK_RESISTANCE = True
 LOCAL_TZ_OFFSET_HOURS = 2
+HISTORY_PER_PAIR = 3  # --history shows this many recent signals for each pair and timeframe
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
@@ -109,6 +109,7 @@ def main():
     history = "--history" in sys.argv
     now = datetime.now(timezone.utc)
     lines = []
+    per_pair = {}
 
     for name, symbol in PAIRS.items():
         dec = 2 if name == "Gold" else 5
@@ -133,13 +134,21 @@ def main():
                 if not history and now - closed_at > pd.Timedelta(minutes=ALERT_WINDOW_MIN):
                     continue
                 for text, lvl in signals_at(df, i, ph, pl):
-                    lines.append(
+                    entry = (
                         f"{name} {tf} | {local_time(closed_at)}\n{text}\n"
                         f"Level {lvl:.{dec}f} | Close {df['close'].iloc[i]:.{dec}f}"
                     )
+                    lines.append(entry)
+                    per_pair.setdefault((name, tf), []).append(entry)
 
     if history:
-        send("Recent signals:\n\n" + "\n\n".join(lines[-10:]) if lines else "No signals in recent data.")
+        picked = []
+        for key, items in per_pair.items():
+            picked.extend(items[-HISTORY_PER_PAIR:])
+        if picked:
+            send("Recent signals:\n\n" + "\n\n".join(picked))
+        else:
+            send("No signals in recent data.")
     elif lines:
         send("Setup alert\n\n" + "\n\n".join(lines))
     else:
