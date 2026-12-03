@@ -1,0 +1,209 @@
+"""Backtest: liquidity sweep and break of resistance setups.
+
+Run from GitHub Actions (backtest.yml). Uses the same rules as scanner.py.
+Results are BEFORE spread and commission, so real results will be worse.
+"""
+import bisect
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+
+import scanner as s
+
+# ---------------- SETTINGS ----------------
+# timeframe -> (Yahoo interval, history to download, minutes per candle)
+# Yahoo only gives about 60 days of 5-minute data and about 2 years of 1-hour data.
+HISTORY = {"5m": ("5m", "60d", 5), "1h": ("1h", "2y", 60)}
+MIN_RR = 1.0        # skip a trade if the target is smaller than 1x the risk
+TP_BUFFER = 0.1     # take profit 10% of the way short of the level (just below resistance)
+MAX_HOLD = 100      # close the trade at market after this many candles
+WAIT_CANDLES = 10   # Plan B: wait up to this many candles after a sweep for a resistance break
+# ------------------------------------------
+
+
+def window(lst, lo, hi):
+    a = bisect.bisect_left(lst, lo)
+    b = bisect.bisect_right(lst, hi)
+    return lst[a:b]
+
+
+def nearest_resistance(df, i, ph, entry):
+    """Nearest unbroken swing high above entry, using only candles up to i."""
+    hi = df["high"].values
+    best = None
+    for p in window(ph, i - s.LOOKBACK, i - 1 - s.SWING):
+        lvl = hi[p]
+        if lvl > entry and hi[p + 1 : i + 1].max() < lvl:
+            if best is None or lvl < best:
+                best = lvl
+    return best
+
+
+def nearest_support(df, i, pl, entry):
+    lo = df["low"].values
+    best = None
+    for p in window(pl, i - s.LOOKBACK, i - 1 - s.SWING):
+        lvl = lo[p]
+        if lvl < entry and lo[p + 1 : i + 1].min() > lvl:
+            if best is None or lvl > best:
+                best = lvl
+    return best
+
+
+def simulate(df, entry_i, side, entry, sl, tp):
+    """Walk forward from the candle after entry. Returns (result in R, exit candle)."""
+    hi, lo, cl = df["high"].values, df["low"].values, df["close"].values
+    risk = abs(entry - sl)
+    last = min(len(df) - 1, entry_i + MAX_HOLD)
+    for k in range(entry_i + 1, last + 1):
+        if side == "long":
+            hit_sl, hit_tp = lo[k] <= sl, hi[k] >= tp
+        else:
+            hit_sl, hit_tp = hi[k] >= sl, lo[k] <= tp
+        if hit_sl:  # if both happen in one candle, assume the stop was hit first
+            return -1.0, k
+        if hit_tp:
+            return abs(tp - entry) / risk, k
+    if last == len(df) - 1 and last - entry_i < MAX_HOLD:
+        return None, last  # still open at the end of the data, ignore it
+    move = (cl[last] - entry) if side == "long" else (entry - cl[last])
+    return move / risk, last
+
+
+def run_plan_a(df, ph, pl):
+    """Enter at the close of the sweep candle."""
+    hi, lo, cl = df["high"].values, df["low"].values, df["close"].values
+    results, free_at = [], 0
+    for i in range(s.LOOKBACK, len(df) - 1):
+        if i < free_at:
+            continue
+        sigs = s.signals_at(
+            df, i, window(ph, i - s.LOOKBACK, i), window(pl, i - s.LOOKBACK, i)
+        )
+        for text, lvl in sigs:
+            entry = cl[i]
+            if text.startswith("Liquidity sweep of swing LOW"):
+                side, sl = "long", lo[i]
+                res = nearest_resistance(df, i, ph, entry)
+                if res is None:
+                    continue
+                tp = res - TP_BUFFER * (res - entry)
+            elif text.startswith("Liquidity sweep of swing HIGH"):
+                side, sl = "short", hi[i]
+                sup = nearest_support(df, i, pl, entry)
+                if sup is None:
+                    continue
+                tp = sup + TP_BUFFER * (entry - sup)
+            else:
+                continue
+            risk = abs(entry - sl)
+            if risk <= 0 or abs(tp - entry) / risk < MIN_RR:
+                continue
+            r, k = simulate(df, i, side, entry, sl, tp)
+            if r is None:
+                continue
+            results.append(r)
+            free_at = k + 1
+            break
+    return results
+
+
+def run_plan_b(df, ph, pl):
+    """Long only. After a sweep of a swing low, wait for a break of resistance, then enter."""
+    hi, lo, cl = df["high"].values, df["low"].values, df["close"].values
+    results, free_at = [], 0
+    sweeps = []
+    for i in range(s.LOOKBACK, len(df) - 1):
+        sigs = s.signals_at(
+            df, i, window(ph, i - s.LOOKBACK, i), window(pl, i - s.LOOKBACK, i)
+        )
+        texts = [t for t, _ in sigs]
+        if any(t.startswith("Liquidity sweep of swing LOW") for t in texts):
+            sweeps.append(i)
+        if i < free_at:
+            continue
+        if any(t.startswith("Break of RESISTANCE") for t in texts):
+            # most recent sweep of a low within the waiting window
+            recent = [x for x in sweeps if 0 < i - x <= WAIT_CANDLES]
+            if not recent:
+                continue
+            sw = recent[-1]
+            sl = lo[sw]
+            if lo[sw + 1 : i + 1].min() <= sl:  # wick low was broken again, setup is dead
+                continue
+            entry = cl[i]
+            res = nearest_resistance(df, i, ph, entry)
+            if res is None:
+                continue
+            tp = res - TP_BUFFER * (res - entry)
+            risk = entry - sl
+            if risk <= 0 or (tp - entry) / risk < MIN_RR:
+                continue
+            r, k = simulate(df, i, "long", entry, sl, tp)
+            if r is None:
+                continue
+            results.append(r)
+            free_at = k + 1
+    return results
+
+
+def summarize(results):
+    n = len(results)
+    if n == 0:
+        return "no trades"
+    wins = [r for r in results if r > 0]
+    losses = [r for r in results if r <= 0]
+    gross_w, gross_l = sum(wins), -sum(losses)
+    pf = (gross_w / gross_l) if gross_l > 0 else float("inf")
+    return (
+        f"{n} trades | wins {len(wins)} ({100 * len(wins) / n:.0f}%) | "
+        f"avg {sum(results) / n:+.2f}R | total {sum(results):+.1f}R | PF {pf:.2f}"
+    )
+
+
+def main():
+    print("Backtest started")
+    out = [
+        "BACKTEST (before spread and fees)",
+        "R = your risk per trade. +1R means you won as much as you risked.",
+        "Plan A = enter when the sweep candle closes.",
+        "Plan B = after a sweep of a low, enter on the next break of resistance.",
+    ]
+    all_a, all_b = [], []
+    for name, symbol in s.PAIRS.items():
+        for tf, (interval, rng, mins) in HISTORY.items():
+            try:
+                df = s.fetch(symbol, interval, rng)
+            except Exception as e:
+                print(f"Could not get {name} {tf}: {e}")
+                out.append(f"\n{name} {tf}: could not get data")
+                continue
+            now = datetime.now(timezone.utc)
+            df = df[df["time"] + pd.Timedelta(minutes=mins) <= now].reset_index(drop=True)
+            if len(df) < s.LOOKBACK + 50:
+                out.append(f"\n{name} {tf}: not enough data")
+                continue
+            days = (df["time"].iloc[-1] - df["time"].iloc[0]).days
+            ph, pl = s.find_pivots(df, s.SWING)
+            a = run_plan_a(df, ph, pl)
+            b = run_plan_b(df, ph, pl)
+            all_a += a
+            all_b += b
+            print(f"{name} {tf}: {len(df)} candles over {days} days | A: {len(a)} | B: {len(b)}")
+            out.append(f"\n{name} {tf} ({days} days of data)")
+            out.append(f"A: {summarize(a)}")
+            out.append(f"B: {summarize(b)}")
+    out.append("\nALL PAIRS")
+    out.append(f"A: {summarize(all_a)}")
+    out.append(f"B: {summarize(all_b)}")
+    out.append(
+        "\nA positive avg R and a profit factor (PF) clearly above 1 is needed, and "
+        "you need many trades (100+) before trusting the numbers. Spread and "
+        "commission are NOT included."
+    )
+    s.send("\n".join(out))
+
+
+if __name__ == "__main__":
+    main()
