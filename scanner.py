@@ -248,6 +248,5 @@ def main():
     else:
         print("No new setups.")
 
-
 if __name__ == "__main__":
     main()
