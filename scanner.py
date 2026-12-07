@@ -1,3 +1,4 @@
+
 """Forex setup scanner: liquidity sweeps and resistance breaks."""
 import os
 import sys
@@ -20,6 +21,48 @@ HISTORY_PER_PAIR = 3  # --history shows this many recent signals for each pair a
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
+
+# ---- Position sizing settings (edit these) ----
+ACCOUNT_BALANCE = 6000   # your account balance in USD
+RISK_PCT = 1.0           # % of balance you risk per trade
+UNITS_PER_LOT = {"Gold": 100, "EUR/USD": 100_000, "GBP/USD": 100_000}
+STOP_BUFFER = {"Gold": 0.30, "EUR/USD": 0.0002, "GBP/USD": 0.0002}  # stop placed this far beyond the wick
+TP_BUFFER = {"Gold": 0.30, "EUR/USD": 0.0002, "GBP/USD": 0.0002}    # target placed this far before resistance/support
+
+
+def sizing_text(name, side, entry, wick, target, dec):
+    """Stop beyond the wick, lot size for RISK_PCT, and risk/reward."""
+    sb, units = STOP_BUFFER[name], UNITS_PER_LOT[name]
+    if side == "buy":
+        stop = wick - sb
+        stop_dist = entry - stop
+        tp = target - TP_BUFFER[name] if target is not None else None
+        reward_dist = tp - entry if tp is not None else None
+    else:
+        stop = wick + sb
+        stop_dist = stop - entry
+        tp = target + TP_BUFFER[name] if target is not None else None
+        reward_dist = entry - tp if tp is not None else None
+    if stop_dist <= 0:
+        return ""
+    risk_usd = ACCOUNT_BALANCE * RISK_PCT / 100
+    lots = max(0.01, int(risk_usd / (stop_dist * units) * 100) / 100)
+    real_risk = lots * stop_dist * units
+    out = (
+        f"\n{side.upper()} idea | Size {lots} lots ({RISK_PCT}% risk)\n"
+        f"SL {stop:.{dec}f}"
+    )
+    if reward_dist is not None and reward_dist > 0:
+        out += (
+            f" | TP {tp:.{dec}f}\n"
+            f"Risk ${real_risk:.0f} | Reward ${lots * reward_dist * units:.0f} "
+            f"| RR {reward_dist / stop_dist:.2f}"
+        )
+        if reward_dist < stop_dist:
+            out += "\nWarning: reward is smaller than risk, consider skipping"
+    else:
+        out += f"\nRisk ${real_risk:.0f} | No target found"
+    return out
 
 
 def fetch(symbol, interval, rng):
@@ -62,24 +105,30 @@ def signals_at(df, i, ph, pl):
     start, end = i - LOOKBACK, i - 1 - SWING
     highs = sorted([p for p in ph if start <= p <= end], reverse=True)
     lows = sorted([p for p in pl if start <= p <= end], reverse=True)
+    high_levels = [hi[p] for p in highs]
+    low_levels = [lo[p] for p in lows]
+    above = [v for v in high_levels if v > cl[i]]
+    below = [v for v in low_levels if v < cl[i]]
+    up_target = min(above) if above else None
+    down_target = max(below) if below else None
 
     if SWEEP_HIGHS:
         for p in highs:
             lvl = hi[p]
             if hi[p + 1 : i].max() < lvl and hi[i] > lvl and cl[i] <= lvl:
-                found.append(("Liquidity sweep of swing HIGH (wick above, closed back below)", lvl))
+                found.append(("Liquidity sweep of swing HIGH (wick above, closed back below)", lvl, "sell", hi[i], down_target))
                 break
     if SWEEP_LOWS:
         for p in lows:
             lvl = lo[p]
             if lo[p + 1 : i].min() > lvl and lo[i] < lvl and cl[i] >= lvl:
-                found.append(("Liquidity sweep of swing LOW (wick below, closed back above)", lvl))
+                found.append(("Liquidity sweep of swing LOW (wick below, closed back above)", lvl, "buy", lo[i], up_target))
                 break
     if BREAK_RESISTANCE:
         for p in highs:
             lvl = hi[p]
             if cl[p + 1 : i].max() <= lvl and cl[i] > lvl:
-                found.append(("Break of RESISTANCE (closed above swing high)", lvl))
+                found.append(("Break of RESISTANCE (closed above swing high)", lvl, "buy", lvl, None))
                 break
     return found
 
@@ -133,10 +182,11 @@ def main():
                 closed_at = df["time"].iloc[i] + pd.Timedelta(minutes=mins)
                 if not history and now - closed_at > pd.Timedelta(minutes=ALERT_WINDOW_MIN):
                     continue
-                for text, lvl in signals_at(df, i, ph, pl):
+                for text, lvl, side, wick, target in signals_at(df, i, ph, pl):
                     entry = (
                         f"{name} {tf} | {local_time(closed_at)}\n{text}\n"
                         f"Level {lvl:.{dec}f} | Close {df['close'].iloc[i]:.{dec}f}"
+                        + sizing_text(name, side, df["close"].iloc[i], wick, target, dec)
                     )
                     lines.append(entry)
                     per_pair.setdefault((name, tf), []).append(entry)
