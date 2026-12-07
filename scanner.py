@@ -6,12 +6,24 @@ from datetime import datetime, timedelta, timezone
 import pandas as pd
 import requests
 
-PAIRS = {"Gold": "GC=F", "EUR/USD": "EURUSD=X", "GBP/USD": "GBPUSD=X"}
+PAIRS = {
+    "Gold": "GC=F",
+    "EUR/USD": "EURUSD=X",
+    "GBP/USD": "GBPUSD=X",
+    "Bitcoin": "BTC-USD",
+    "AUD/USD": "AUDUSD=X",
+    "NZD/USD": "NZDUSD=X",
+    "USD/JPY": "USDJPY=X",
+    "USD/CAD": "USDCAD=X",
+    "USD/CHF": "USDCHF=X",
+}
 TIMEFRAMES = {
     "5m": ("5m", "5d", 5),
     "15m": ("15m", "5d", 15),
     "30m": ("30m", "5d", 30),
     "1h": ("1h", "1mo", 60),
+    "4h": ("1h", "3mo", 240),    # Yahoo has no 4h data, so 1h candles are combined into 4h
+    "1d": ("1d", "1y", 1440),
 }
 
 SWING = 3
@@ -29,14 +41,28 @@ CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 # ---- Position sizing settings (edit these) ----
 ACCOUNT_BALANCE = 6000   # your account balance in USD
 RISK_PCT = 1.0           # % of balance you risk per trade
-UNITS_PER_LOT = {"Gold": 100, "EUR/USD": 100_000, "GBP/USD": 100_000}
-STOP_BUFFER = {"Gold": 0.30, "EUR/USD": 0.0002, "GBP/USD": 0.0002}  # stop placed this far beyond the wick
-TP_BUFFER = {"Gold": 0.30, "EUR/USD": 0.0002, "GBP/USD": 0.0002}    # target placed this far before resistance/support
+# Units per 1 lot. Bitcoin: 1 lot = 1 BTC on most brokers, check yours.
+UNITS_PER_LOT = {
+    "Gold": 100, "EUR/USD": 100_000, "GBP/USD": 100_000, "Bitcoin": 1,
+    "AUD/USD": 100_000, "NZD/USD": 100_000,
+    "USD/JPY": 100_000, "USD/CAD": 100_000, "USD/CHF": 100_000,
+}
+# Pairs where USD is the first currency: profit is in the other currency, so convert back to USD
+USD_BASE = {"USD/JPY", "USD/CAD", "USD/CHF"}
+DECIMALS = {"Gold": 2, "Bitcoin": 2, "USD/JPY": 3}  # everything else uses 5
+# Stop placed this far beyond the wick / target placed this far before resistance
+STOP_BUFFER = {
+    "Gold": 0.30, "EUR/USD": 0.0002, "GBP/USD": 0.0002, "Bitcoin": 20.0,
+    "AUD/USD": 0.0002, "NZD/USD": 0.0002,
+    "USD/JPY": 0.02, "USD/CAD": 0.0002, "USD/CHF": 0.0002,
+}
+TP_BUFFER = dict(STOP_BUFFER)
 
 
 def sizing_text(name, side, entry, wick, target, dec):
     """Stop beyond the wick, lot size for RISK_PCT, and risk/reward."""
-    sb, units = STOP_BUFFER[name], UNITS_PER_LOT[name]
+    sb = STOP_BUFFER[name]
+    units = UNITS_PER_LOT[name] / (entry if name in USD_BASE else 1)
     if side == "buy":
         stop = wick - sb
         stop_dist = entry - stop
@@ -90,6 +116,18 @@ def fetch(symbol, interval, rng):
         }
     )
     return df.dropna().reset_index(drop=True)
+
+
+def to_4h(df):
+    """Combine 1h candles into 4h candles (00:00, 04:00, 08:00... UTC)."""
+    out = (
+        df.set_index("time")
+        .resample("4h")
+        .agg({"open": "first", "high": "max", "low": "min", "close": "last"})
+        .dropna()
+        .reset_index()
+    )
+    return out
 
 
 def find_pivots(df, n):
@@ -165,13 +203,15 @@ def main():
     per_pair = {}
 
     for name, symbol in PAIRS.items():
-        dec = 2 if name == "Gold" else 5
+        dec = DECIMALS.get(name, 5)
         for tf, (interval, rng, mins) in TIMEFRAMES.items():
             try:
                 df = fetch(symbol, interval, rng)
             except Exception as e:
                 print(f"Could not get {name} {tf}: {e}")
                 continue
+            if tf == "4h":
+                df = to_4h(df)
             df = df[df["time"] + pd.Timedelta(minutes=mins) <= now].reset_index(drop=True)
             if len(df) < LOOKBACK + SWING + 5:
                 print(f"Not enough data for {name} {tf}")
