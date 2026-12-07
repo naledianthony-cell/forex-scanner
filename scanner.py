@@ -1,4 +1,3 @@
-
 """Forex setup scanner: liquidity sweeps and resistance breaks."""
 import os
 import sys
@@ -8,7 +7,12 @@ import pandas as pd
 import requests
 
 PAIRS = {"Gold": "GC=F", "EUR/USD": "EURUSD=X", "GBP/USD": "GBPUSD=X"}
-TIMEFRAMES = {"5m": ("5m", "5d", 5), "1h": ("1h", "1mo", 60)}
+TIMEFRAMES = {
+    "5m": ("5m", "5d", 5),
+    "15m": ("15m", "5d", 15),
+    "30m": ("30m", "5d", 30),
+    "1h": ("1h", "1mo", 60),
+}
 
 SWING = 3
 LOOKBACK = 60
