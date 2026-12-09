@@ -1,4 +1,4 @@
-"""Forex setup scanner: liquidity sweeps and resistance breaks."""
+"""Forex setup scanner: liquidity sweeps, resistance breaks, break and retest, and trend + price action pullbacks."""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -32,7 +32,22 @@ ALERT_WINDOW_MIN = 5
 SWEEP_HIGHS = True
 SWEEP_LOWS = True
 BREAK_RESISTANCE = True
+BREAK_SUPPORT = True
 LOCAL_TZ_OFFSET_HOURS = 2
+# ---- Trend + price action strategy (trend, pullback to support/resistance, pin bar / engulfing) ----
+TREND_PULLBACK = True
+TREND_TIMEFRAMES = ("1h", "4h", "1d")  # works best on higher time frames
+EMA_PERIOD = 50
+TREND_SWING = 6          # bigger swings used only to judge the trend
+TOUCH_ATR = 0.30         # how close to a level counts as touching (x ATR)
+PIN_WICK_RATIO = 2.0     # rejection wick must be at least 2x the body
+PIN_WICK_SHARE = 0.55    # ...and at least 55% of the whole candle
+TREND_RR = 2.0           # take profit = 2 x risk
+# ---- Break and retest: price breaks a level, pulls back to it, and the level holds (buy on resistance, sell on support) ----
+BREAK_RETEST = True
+RETEST_MAX_BARS = 30     # retest must happen within this many candles after the break
+RETEST_MOVE_ATR = 0.5    # price must first move this far (x ATR) above the level after the break
+RETEST_RR = 2.0          # take profit = 2 x risk
 HISTORY_PER_PAIR = 3  # --history shows this many recent signals for each pair and timeframe
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN")
@@ -172,6 +187,135 @@ def signals_at(df, i, ph, pl):
             if cl[p + 1 : i].max() <= lvl and cl[i] > lvl:
                 found.append(("Break of RESISTANCE (closed above swing high)", lvl, "buy", lvl, None))
                 break
+    if BREAK_SUPPORT:
+        for p in lows:
+            lvl = lo[p]
+            if cl[p + 1 : i].min() >= lvl and cl[i] < lvl:
+                found.append(("Break of SUPPORT (closed below swing low)", lvl, "sell", lvl, None))
+                break
+    return found
+
+
+def trend_signals(df, i, name, tf, ema, ph, pl, ph6, pl6):
+    """Trend + price action: pullback to a level in the trend, confirmed by a pin bar or engulfing candle."""
+    if not TREND_PULLBACK or tf not in TREND_TIMEFRAMES or i < EMA_PERIOD + 10:
+        return []
+    hi, lo, cl, op = df["high"].values, df["low"].values, df["close"].values, df["open"].values
+
+    # 1) trend from big swings + rising/falling EMA
+    th = [p for p in ph6 if p <= i - TREND_SWING][-2:]
+    tl = [p for p in pl6 if p <= i - TREND_SWING][-2:]
+    if len(th) < 2 or len(tl) < 2:
+        return []
+    hh, hl = hi[th[1]] > hi[th[0]], lo[tl[1]] > lo[tl[0]]
+    lh, ll = hi[th[1]] < hi[th[0]], lo[tl[1]] < lo[tl[0]]
+    if hh and hl and ema[i] > ema[i - 10]:
+        trend = "up"
+    elif lh and ll and ema[i] < ema[i - 10]:
+        trend = "down"
+    else:
+        return []
+
+    # 2) ATR and support/resistance levels (same swing levels the scanner already uses)
+    tr = [max(hi[j] - lo[j], abs(hi[j] - cl[j - 1]), abs(lo[j] - cl[j - 1])) for j in range(i - 13, i + 1)]
+    atr = sum(tr) / len(tr)
+    if atr <= 0:
+        return []
+    tol = atr * TOUCH_ATR
+    start, end = i - LOOKBACK, i - 1 - SWING
+    high_levels = [hi[p] for p in ph if start <= p <= end]
+    low_levels = [lo[p] for p in pl if start <= p <= end]
+
+    body = abs(cl[i] - op[i])
+    rng = hi[i] - lo[i]
+    if rng <= 0:
+        return []
+    sb, found = STOP_BUFFER[name], []
+
+    if trend == "up":
+        lower = min(op[i], cl[i]) - lo[i]
+        pin = lower >= PIN_WICK_RATIO * max(body, rng * 0.05) and lower / rng >= PIN_WICK_SHARE
+        engulf = cl[i - 1] < op[i - 1] and cl[i] > op[i] and cl[i] >= op[i - 1] and op[i] <= cl[i - 1]
+        pattern = "pin bar" if pin else ("bullish engulfing" if engulf else None)
+        if pattern:
+            levels = low_levels + [v for v in high_levels if v < cl[i]]  # old resistance flipped to support
+            for lvl in sorted(levels, reverse=True):
+                if abs(lo[i] - lvl) <= tol or lo[i] <= lvl <= cl[i]:
+                    risk = cl[i] - (lo[i] - sb)
+                    if risk > 0:
+                        target = cl[i] + TREND_RR * risk + TP_BUFFER[name]
+                        found.append((f"Trend + price action: uptrend pullback to support, {pattern}", lvl, "buy", lo[i], target))
+                    break
+    else:
+        upper = hi[i] - max(op[i], cl[i])
+        pin = upper >= PIN_WICK_RATIO * max(body, rng * 0.05) and upper / rng >= PIN_WICK_SHARE
+        engulf = cl[i - 1] > op[i - 1] and cl[i] < op[i] and cl[i] <= op[i - 1] and op[i] >= cl[i - 1]
+        pattern = "pin bar" if pin else ("bearish engulfing" if engulf else None)
+        if pattern:
+            levels = high_levels + [v for v in low_levels if v > cl[i]]  # old support flipped to resistance
+            for lvl in sorted(levels):
+                if abs(hi[i] - lvl) <= tol or cl[i] <= lvl <= hi[i]:
+                    risk = (hi[i] + sb) - cl[i]
+                    if risk > 0:
+                        target = cl[i] - TREND_RR * risk - TP_BUFFER[name]
+                        found.append((f"Trend + price action: downtrend pullback to resistance, {pattern}", lvl, "sell", hi[i], target))
+                    break
+    return found
+
+
+def retest_signals(df, i, name, ph, pl):
+    """Break and retest. Buy: broke resistance, pulled back, held as support. Sell: broke support, pulled up, held as resistance."""
+    if not BREAK_RETEST or i < 20:
+        return []
+    hi, lo, cl, op = df["high"].values, df["low"].values, df["close"].values, df["open"].values
+    tr = [max(hi[j] - lo[j], abs(hi[j] - cl[j - 1]), abs(lo[j] - cl[j - 1])) for j in range(i - 13, i + 1)]
+    atr = sum(tr) / len(tr)
+    if atr <= 0:
+        return []
+    tol = atr * TOUCH_ATR
+    sb = STOP_BUFFER[name]
+    start, end = i - LOOKBACK, i - 1 - SWING
+    found = []
+
+    if cl[i] > op[i]:  # BUY: retest of broken resistance, candle closes bullish
+        for p in sorted([p for p in ph if start <= p <= end], reverse=True):
+            lvl = hi[p]
+            broke = [k for k in range(p + 1, i) if cl[k] > lvl]
+            if not broke:
+                continue
+            k0 = broke[0]
+            if i - k0 < 2 or i - k0 > RETEST_MAX_BARS:
+                continue
+            if min(cl[k0 + 1 : i]) <= lvl - tol:           # level failed
+                continue
+            if max(hi[k0:i]) < lvl + atr * RETEST_MOVE_ATR:  # never moved away
+                continue
+            if lo[i] <= lvl + tol and lo[i] > lvl - atr * 0.5 and cl[i] > lvl:
+                risk = cl[i] - (lo[i] - sb)
+                if risk > 0:
+                    target = cl[i] + RETEST_RR * risk + TP_BUFFER[name]
+                    found.append(("Retest of broken RESISTANCE (pulled back to the level and held as support)", lvl, "buy", lo[i], target))
+                    break
+
+    if cl[i] < op[i]:  # SELL: retest of broken support, candle closes bearish
+        for p in sorted([p for p in pl if start <= p <= end], reverse=True):
+            lvl = lo[p]
+            broke = [k for k in range(p + 1, i) if cl[k] < lvl]
+            if not broke:
+                continue
+            k0 = broke[0]
+            if i - k0 < 2 or i - k0 > RETEST_MAX_BARS:
+                continue
+            if max(cl[k0 + 1 : i]) >= lvl + tol:           # level failed
+                continue
+            if min(lo[k0:i]) > lvl - atr * RETEST_MOVE_ATR:  # never moved away
+                continue
+            if hi[i] >= lvl - tol and hi[i] < lvl + atr * 0.5 and cl[i] < lvl:
+                risk = (hi[i] + sb) - cl[i]
+                if risk > 0:
+                    target = cl[i] - RETEST_RR * risk - TP_BUFFER[name]
+                    found.append(("Retest of broken SUPPORT (pulled up to the level and held as resistance)", lvl, "sell", hi[i], target))
+                    break
     return found
 
 
@@ -218,6 +362,8 @@ def main():
                 continue
             print(f"Checked {name} {tf}: {len(df)} candles")
             ph, pl = find_pivots(df, SWING)
+            ph6, pl6 = find_pivots(df, TREND_SWING)
+            ema = df["close"].ewm(span=EMA_PERIOD, adjust=False).mean().values
             if history:
                 candles = range(max(LOOKBACK, len(df) - 150), len(df))
             else:
@@ -226,7 +372,7 @@ def main():
                 closed_at = df["time"].iloc[i] + pd.Timedelta(minutes=mins)
                 if not history and now - closed_at > pd.Timedelta(minutes=ALERT_WINDOW_MIN):
                     continue
-                for text, lvl, side, wick, target in signals_at(df, i, ph, pl):
+                for text, lvl, side, wick, target in signals_at(df, i, ph, pl) + trend_signals(df, i, name, tf, ema, ph, pl, ph6, pl6) + retest_signals(df, i, name, ph, pl):
                     entry = (
                         f"{name} {tf} | {local_time(closed_at)}\n{text}\n"
                         f"Level {lvl:.{dec}f} | Close {df['close'].iloc[i]:.{dec}f}"
