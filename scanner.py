@@ -1,6 +1,7 @@
 """Forex setup scanner: liquidity sweeps, resistance breaks, break and retest, and trend + price action pullbacks."""
 import os
 import sys
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
@@ -51,6 +52,11 @@ RETEST_RR = 2.0          # take profit = 2 x risk
 RETEST_TOUCH_ATR = 0.15  # retest must come this close to the level (x ATR), tighter than TOUCH_ATR
 RETEST_MAX_CLOSE_ATR = 1.0  # skip if the candle closes further than this (x ATR) from the level
 MIN_RR = 1.0             # hide alerts whose reward is smaller than this x risk (set 0 to show everything)
+# ---- Backtest settings (run with --backtest) ----
+BT_RANGES = {"5m": "30d", "15m": "60d", "30m": "60d", "1h": "1y", "4h": "1y", "1d": "5y"}  # how much past data to test on
+BT_MAX_BARS = 100     # if neither stop nor target is hit within this many candles, close the trade at market
+BT_DEFAULT_RR = 2.0   # alerts with no target (breaks) are tested with a target at this x risk
+BT_MIN_TRADES = 15    # only show rows with at least this many trades
 HISTORY_PER_PAIR = 3  # --history shows this many recent signals for each pair and timeframe
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN")
@@ -345,10 +351,195 @@ def send(text):
     print("Telegram:", r.status_code, r.text[:200])
 
 
+def win(lst, a, b):
+    """Items of a sorted list between a and b (inclusive)."""
+    return lst[bisect_left(lst, a) : bisect_right(lst, b)]
+
+
+def setup_label(text, side):
+    if text.startswith("Liquidity sweep of swing HIGH"):
+        return "Sweep of HIGH (sell)"
+    if text.startswith("Liquidity sweep of swing LOW"):
+        return "Sweep of LOW (buy)"
+    if text.startswith("Break of RESISTANCE"):
+        return "Break of RESISTANCE (buy)"
+    if text.startswith("Break of SUPPORT"):
+        return "Break of SUPPORT (sell)"
+    if text.startswith("Retest of broken RESISTANCE"):
+        return "Retest of resistance (buy)"
+    if text.startswith("Retest of broken SUPPORT"):
+        return "Retest of support (sell)"
+    return f"Trend + price action ({side})"
+
+
+def trade_levels(name, side, entry, wick, target):
+    """Stop and take profit exactly like the alert shows. Returns None if the alert would be hidden."""
+    sb = STOP_BUFFER[name]
+    if side == "buy":
+        stop = wick - sb
+        risk = entry - stop
+        tp = target - TP_BUFFER[name] if target is not None else None
+        reward = tp - entry if tp is not None else None
+    else:
+        stop = wick + sb
+        risk = stop - entry
+        tp = target + TP_BUFFER[name] if target is not None else None
+        reward = entry - tp if tp is not None else None
+    if risk <= 0:
+        return None
+    if reward is not None and reward > 0:
+        if reward / risk < MIN_RR:
+            return None          # live scanner hides these too
+    else:
+        tp = entry + BT_DEFAULT_RR * risk if side == "buy" else entry - BT_DEFAULT_RR * risk
+    return stop, tp, risk
+
+
+def simulate(side, entry, stop, tp, risk, hi, lo, cl, i):
+    """Walk forward from candle i. Returns (R result, exit index) or None if there is not enough data."""
+    n = len(cl)
+    last = min(n - 1, i + BT_MAX_BARS)
+    for j in range(i + 1, last + 1):
+        if side == "buy":
+            hit_sl, hit_tp = lo[j] <= stop, hi[j] >= tp
+        else:
+            hit_sl, hit_tp = hi[j] >= stop, lo[j] <= tp
+        if hit_sl:                                   # if both happen in one candle, count the loss
+            return -1.0, j
+        if hit_tp:
+            return abs(tp - entry) / risk, j
+    if last - i < BT_MAX_BARS:                       # ran out of data before the trade finished
+        return None
+    r = (cl[last] - entry) / risk if side == "buy" else (entry - cl[last]) / risk
+    return r, last
+
+
+def summarize(rs):
+    n = len(rs)
+    wins = sum(1 for r in rs if r > 0)
+    gain = sum(r for r in rs if r > 0)
+    loss = -sum(r for r in rs if r < 0)
+    pf = gain / loss if loss > 0 else float("inf")
+    return n, 100 * wins / n, sum(rs) / n, sum(rs), pf
+
+
+def fmt_row(label, rs):
+    n, wr, avg, tot, pf = summarize(rs)
+    pf_txt = "inf" if pf == float("inf") else f"{pf:.2f}"
+    return f"{label}\n   {n} trades | win {wr:.0f}% | avg {avg:+.2f}R | total {tot:+.1f}R | PF {pf_txt}"
+
+
+def send_chunks(lines):
+    msg = ""
+    for ln in lines:
+        if len(msg) + len(ln) + 1 > 3800:
+            send(msg)
+            msg = ""
+        msg += ln + "\n"
+    if msg.strip():
+        send(msg)
+
+
+def run_backtest():
+    now = datetime.now(timezone.utc)
+    records = []   # (setup, timeframe, pair, R)
+    for name, symbol in PAIRS.items():
+        for tf, (interval, rng, mins) in TIMEFRAMES.items():
+            try:
+                df = fetch(symbol, interval, BT_RANGES.get(tf, rng))
+            except Exception as e:
+                print(f"Could not get long data for {name} {tf} ({e}), using short range")
+                try:
+                    df = fetch(symbol, interval, rng)
+                except Exception as e2:
+                    print(f"Could not get {name} {tf}: {e2}")
+                    continue
+            if tf == "4h":
+                df = to_4h(df)
+            df = df[df["time"] + pd.Timedelta(minutes=mins) <= now].reset_index(drop=True)
+            if len(df) < LOOKBACK + SWING + 5:
+                continue
+            hi, lo, cl = df["high"].values, df["low"].values, df["close"].values
+            ph, pl = find_pivots(df, SWING)
+            ph6, pl6 = find_pivots(df, TREND_SWING)
+            ema = df["close"].ewm(span=EMA_PERIOD, adjust=False).mean().values
+            busy = {}
+            before = len(records)
+            for i in range(LOOKBACK, len(df) - 1):
+                phw, plw = win(ph, i - LOOKBACK - 1, i), win(pl, i - LOOKBACK - 1, i)
+                ph6w, pl6w = win(ph6, i - 400, i), win(pl6, i - 400, i)
+                sigs = (
+                    signals_at(df, i, phw, plw)
+                    + trend_signals(df, i, name, tf, ema, phw, plw, ph6w, pl6w)
+                    + retest_signals(df, i, name, phw, plw)
+                )
+                for text, lvl, side, wick, target in sigs:
+                    lv = trade_levels(name, side, cl[i], wick, target)
+                    if lv is None:
+                        continue
+                    stop, tp, risk = lv
+                    label = setup_label(text, side)
+                    key = (label,)
+                    if i <= busy.get(key, -1):      # one open trade per setup at a time
+                        continue
+                    res = simulate(side, cl[i], stop, tp, risk, hi, lo, cl, i)
+                    if res is None:
+                        continue
+                    r, exit_i = res
+                    busy[key] = exit_i
+                    records.append((label, tf, name, r))
+            print(f"Backtested {name} {tf}: {len(df)} candles, {len(records) - before} trades")
+
+    if not records:
+        send("Backtest finished but found no trades (could not get data?).")
+        return
+
+    ranges = ", ".join(f"{k} {v}" for k, v in BT_RANGES.items())
+    lines = [
+        "BACKTEST RESULTS",
+        "Past data only. 1R = your stop distance. Stops and targets as in the alerts.",
+        "No spread or fees included. If stop and target are hit in one candle, it counts as a loss.",
+        f"Data: {ranges}",
+        "",
+        "BY SETUP (all pairs, all timeframes)",
+    ]
+    by_setup = {}
+    for label, tf, pair, r in records:
+        by_setup.setdefault(label, []).append(r)
+    for label, rs in sorted(by_setup.items(), key=lambda kv: summarize(kv[1])[2], reverse=True):
+        lines.append(fmt_row(label, rs))
+    send_chunks(lines)
+
+    lines = [f"BY SETUP AND TIMEFRAME (at least {BT_MIN_TRADES} trades, best first)"]
+    combo = {}
+    for label, tf, pair, r in records:
+        combo.setdefault((label, tf), []).append(r)
+    rows = [(k, v) for k, v in combo.items() if len(v) >= BT_MIN_TRADES]
+    rows.sort(key=lambda kv: summarize(kv[1])[2], reverse=True)
+    for (label, tf), rs in rows:
+        lines.append(fmt_row(f"{label} | {tf}", rs))
+    if not rows:
+        lines.append("Not enough trades in any row.")
+    send_chunks(lines)
+
+    lines = ["BY PAIR (all setups)"]
+    by_pair = {}
+    for label, tf, pair, r in records:
+        by_pair.setdefault(pair, []).append(r)
+    for pair, rs in sorted(by_pair.items(), key=lambda kv: summarize(kv[1])[2], reverse=True):
+        lines.append(fmt_row(pair, rs))
+    lines.append("")
+    lines.append("avg = average result per trade in R. PF = profit factor (above 1 means winners outweigh losers).")
+    send_chunks(lines)
+
+
 def main():
     print("Scanner started. Arguments:", sys.argv[1:])
     if "--test" in sys.argv:
         send("Test message: your forex scanner can reach you.")
+        return
+    if "--backtest" in sys.argv:
+        run_backtest()
         return
     history = "--history" in sys.argv
     now = datetime.now(timezone.utc)
