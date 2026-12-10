@@ -48,6 +48,9 @@ BREAK_RETEST = True
 RETEST_MAX_BARS = 30     # retest must happen within this many candles after the break
 RETEST_MOVE_ATR = 0.5    # price must first move this far (x ATR) above the level after the break
 RETEST_RR = 2.0          # take profit = 2 x risk
+RETEST_TOUCH_ATR = 0.15  # retest must come this close to the level (x ATR), tighter than TOUCH_ATR
+RETEST_MAX_CLOSE_ATR = 1.0  # skip if the candle closes further than this (x ATR) from the level
+MIN_RR = 1.0             # hide alerts whose reward is smaller than this x risk (set 0 to show everything)
 HISTORY_PER_PAIR = 3  # --history shows this many recent signals for each pair and timeframe
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN")
@@ -98,6 +101,8 @@ def sizing_text(name, side, entry, wick, target, dec):
         f"SL {stop:.{dec}f}"
     )
     if reward_dist is not None and reward_dist > 0:
+        if reward_dist / stop_dist < MIN_RR:
+            return None  # reward too small compared with risk: hide this alert
         out += (
             f" | TP {tp:.{dec}f}\n"
             f"Risk ${real_risk:.0f} | Reward ${lots * reward_dist * units:.0f} "
@@ -272,7 +277,11 @@ def retest_signals(df, i, name, ph, pl):
     atr = sum(tr) / len(tr)
     if atr <= 0:
         return []
-    tol = atr * TOUCH_ATR
+    # ATR from the candles BEFORE this one, so a spike candle does not inflate it
+    tr_prev = [max(hi[j] - lo[j], abs(hi[j] - cl[j - 1]), abs(lo[j] - cl[j - 1])) for j in range(i - 14, i)]
+    atr_prev = sum(tr_prev) / len(tr_prev)
+    tol = atr_prev * RETEST_TOUCH_ATR
+    max_close = atr_prev * RETEST_MAX_CLOSE_ATR
     sb = STOP_BUFFER[name]
     start, end = i - LOOKBACK, i - 1 - SWING
     found = []
@@ -290,7 +299,7 @@ def retest_signals(df, i, name, ph, pl):
                 continue
             if max(hi[k0:i]) < lvl + atr * RETEST_MOVE_ATR:  # never moved away
                 continue
-            if lo[i] <= lvl + tol and lo[i] > lvl - atr * 0.5 and cl[i] > lvl:
+            if lo[i] <= lvl + tol and lo[i] > lvl - atr * 0.5 and lvl < cl[i] <= lvl + max_close:
                 risk = cl[i] - (lo[i] - sb)
                 if risk > 0:
                     target = cl[i] + RETEST_RR * risk + TP_BUFFER[name]
@@ -310,7 +319,7 @@ def retest_signals(df, i, name, ph, pl):
                 continue
             if min(lo[k0:i]) > lvl - atr * RETEST_MOVE_ATR:  # never moved away
                 continue
-            if hi[i] >= lvl - tol and hi[i] < lvl + atr * 0.5 and cl[i] < lvl:
+            if hi[i] >= lvl - tol and hi[i] < lvl + atr * 0.5 and lvl - max_close <= cl[i] < lvl:
                 risk = (hi[i] + sb) - cl[i]
                 if risk > 0:
                     target = cl[i] - RETEST_RR * risk - TP_BUFFER[name]
@@ -373,10 +382,13 @@ def main():
                 if not history and now - closed_at > pd.Timedelta(minutes=ALERT_WINDOW_MIN):
                     continue
                 for text, lvl, side, wick, target in signals_at(df, i, ph, pl) + trend_signals(df, i, name, tf, ema, ph, pl, ph6, pl6) + retest_signals(df, i, name, ph, pl):
+                    sizing = sizing_text(name, side, df["close"].iloc[i], wick, target, dec)
+                    if sizing is None:  # RR below MIN_RR
+                        continue
                     entry = (
                         f"{name} {tf} | {local_time(closed_at)}\n{text}\n"
                         f"Level {lvl:.{dec}f} | Close {df['close'].iloc[i]:.{dec}f}"
-                        + sizing_text(name, side, df["close"].iloc[i], wick, target, dec)
+                        + sizing
                     )
                     lines.append(entry)
                     per_pair.setdefault((name, tf), []).append(entry)
